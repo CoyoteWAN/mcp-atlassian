@@ -468,10 +468,36 @@ class AttachmentsMixin(ConfluenceClient, AttachmentsOperationsProto):
         try:
             # Build the API endpoint URL
             base_url = self.config.url.rstrip("/")
-            url = f"{base_url}/rest/api/content/{content_id}/child/attachment"
+            base_url_attach = f"{base_url}/rest/api/content/{content_id}/child/attachment"
 
-            # Prepare headers (X-Atlassian-Token required for file uploads)
-            headers = {"X-Atlassian-Token": "nocheck"}
+            # X-Atlassian-Token header value differs by deployment type:
+            # - Cloud docs use "nocheck" (no hyphen)
+            # - Server/Data Center docs use "no-check" (hyphen)
+            # Using the wrong value causes a 400 on Server/DC instances.
+            xsrf_token = "nocheck" if self.config.is_cloud else "no-check"
+            headers = {"X-Atlassian-Token": xsrf_token}
+
+            # Check if an attachment with this filename already exists.
+            # Server/DC returns 400 when POSTing to the create endpoint for a
+            # duplicate filename — must route to the version update endpoint instead.
+            existing_id = None
+            try:
+                check = self.confluence._session.get(
+                    base_url_attach,
+                    params={"filename": filename},
+                    headers=headers,
+                )
+                if check.status_code == 200:
+                    results = check.json().get("results", [])
+                    if results:
+                        existing_id = results[0]["id"]
+            except Exception:
+                pass  # Fall through to create endpoint on any error
+
+            if existing_id:
+                url = f"{base_url_attach}/{existing_id}/data"
+            else:
+                url = base_url_attach
 
             # Prepare multipart form data
             files = {"file": (filename, open(file_path, "rb"))}
@@ -484,7 +510,6 @@ class AttachmentsMixin(ConfluenceClient, AttachmentsOperationsProto):
             if minor_edit is not None:
                 data["minorEdit"] = str(minor_edit).lower()
 
-            # POST creates a new attachment or a new version if same filename exists
             response = self.confluence._session.post(
                 url, headers=headers, files=files, data=data
             )
